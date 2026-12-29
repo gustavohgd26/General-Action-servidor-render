@@ -125,6 +125,7 @@ class Servidor:
         self.jogadores = {}        # id -> dados
         self.conexoes = {}         # id -> socket
         self.eventos = {}          # id -> fila de eventos a enviar
+        self.chat_hist = {}        # id -> instantes das ultimas mensagens (anti-spam)
         self.prox_tiro = {}        # id -> instante em que pode atirar de novo (limite de cadencia)
         self.kill_creditada = {}   # id -> ja creditou a kill desta morte?
         self.proximo_id = 1
@@ -415,11 +416,32 @@ class Servidor:
                     self.kill_creditada.pop(pid, None)
                     self.vel.pop(pid, None)
                     self.prox_tiro.pop(pid, None)
+                    self.chat_hist.pop(pid, None)
                 print(f"[-] jogador {pid} saiu")
             try:
                 sock.close()
             except OSError:
                 pass
+
+    def _chat(self, pid, j, texto, so_time):
+        """Chat da partida (chamado com o lock). Limpa o texto e limita spam (4 msgs / 6 s)."""
+        texto = "".join(c for c in texto if c.isprintable()).strip()[:80]
+        if not texto:
+            return
+        agora = time.monotonic()
+        hist = [t for t in self.chat_hist.get(pid, []) if agora - t < 6.0]
+        if len(hist) >= 4:
+            self.chat_hist[pid] = hist
+            return
+        hist.append(agora)
+        self.chat_hist[pid] = hist
+        ev = {"t": "chat", "de": pid, "nick": j["nick"], "time": j["time"], "msg": texto, "eq": so_time}
+        for outro in list(self.conexoes):
+            if so_time and self.jogadores.get(outro, {}).get("time") != j["time"]:
+                continue
+            fila = self.eventos.setdefault(outro, [])
+            if len(fila) < MAX_EVENTOS_FILA:
+                fila.append(ev)
 
     def _processar(self, pid, msg):
         limpos = limpar_estado(msg)
@@ -440,6 +462,9 @@ class Servidor:
                     if v > 400:
                         vx, vy = vx * 400 / v, vy * 400 / v
                     self.vel[pid] = [j["x"], j["y"], agora, 0.5 * ant[3] + 0.5 * vx, 0.5 * ant[4] + 0.5 * vy]
+
+            if isinstance(msg.get("chat"), str):
+                self._chat(pid, j, msg["chat"], bool(msg.get("chat_eq")))
 
             if tiros and not j["morto"]:
                 cd = CLASSES[classe_valida(j.get("classe"))]["cooldown"] * 0.6
@@ -481,6 +506,7 @@ class Hub:
     Todos so fazem conexao de SAIDA para o Hub, entao ninguem precisa abrir porta no roteador.
     """
     def __init__(self, porta=5555, max_salas=30, max_salas_por_ip=3):
+        self.contas = None      # ligado pelo ws_gateway.py (so o servidor online tem contas)
         self.porta = porta
         self.max_salas = max_salas
         self.max_salas_por_ip = max_salas_por_ip
@@ -599,6 +625,12 @@ class Hub:
             h = ola.get("hello") if isinstance(ola, dict) else None
             if not isinstance(h, dict):
                 enviar(sock, {"erro": "Update your game"})
+                return
+            if isinstance(h.get("conta"), dict):       # login / sincronizacao de progresso
+                if self.contas is None:
+                    enviar(sock, {"erro": "Accounts are not set up on the server yet"})
+                else:
+                    enviar(sock, self.contas.tratar(h["conta"]))
                 return
             if isinstance(h.get("criar"), dict):
                 sala, erro = self._criar(h["criar"], addr[0])

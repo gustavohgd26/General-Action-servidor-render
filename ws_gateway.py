@@ -10,14 +10,17 @@ Uso local:  python ws_gateway.py [porta]      (porta vem da variavel PORT no Ren
 import asyncio
 import os
 import sys
+import threading
 from http import HTTPStatus
 
 import websockets
 from websockets.asyncio.server import serve
 
 import server as srv
+from contas import Contas
 
 PORTA_INTERNA = 5555
+contas = None
 
 
 async def ponte(ws):
@@ -53,7 +56,8 @@ async def ponte(ws):
 def saude(conexao, requisicao):
     """GET normal (health check do Render e 'acordar') -> 200. WebSocket segue o fluxo normal."""
     if requisicao.headers.get("Upgrade", "").lower() != "websocket":
-        return conexao.respond(HTTPStatus.OK, "General Action server is running\n")
+        estado = "OFF (no DATABASE_URL)" if contas is None else contas.estado
+        return conexao.respond(HTTPStatus.OK, "General Action server is running\nAccounts: %s\n" % estado)
     return None
 
 
@@ -67,7 +71,18 @@ if __name__ == "__main__":
     porta = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.environ.get("PORT", "10000"))
     # Todos chegam como 127.0.0.1 pela ponte, entao o limite de salas por IP precisa ser global.
     hub = srv.Hub(PORTA_INTERNA, max_salas=20, max_salas_por_ip=20)
+    contas = Contas.do_ambiente()
+    hub.contas = contas
     hub.iniciar()
+    if contas is not None:
+        def _testar_banco():
+            try:
+                contas.preparar()
+                print("Contas: banco pronto", flush=True)
+            except Exception as e:
+                contas.estado = "DATABASE ERROR"
+                print("Contas: erro no banco: %s: %s" % (type(e).__name__, str(e)[:200]), flush=True)
+        threading.Thread(target=_testar_banco, daemon=True).start()
     print("Hub interno na porta %d" % PORTA_INTERNA, flush=True)
     try:
         asyncio.run(main(porta))
